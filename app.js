@@ -3,7 +3,7 @@
    ============================================================ */
 
 // Shown at the bottom of Settings so you can tell which build the phone is running
-const APP_BUILD = '30 Oct 2026, build 52';
+const APP_BUILD = '24 Dec 2026, build 53';
 
 // ---- Service Worker Registration (force update) ----
 if ('serviceWorker' in navigator) {
@@ -71,8 +71,13 @@ const firebaseConfig = {
   measurementId: "G-9ZRJFGR1MY"
 };
 let db = null;
+// A tab on localhost (a development preview) stays off the cloud completely,
+// so a test tab can never read or write the live data. Add ?sync to the
+// address to connect a local tab on purpose, or ?nosync to disconnect any tab.
+const NOSYNC = /[?&]nosync\b/.test(location.search) ||
+  (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) && !/[?&]sync\b/.test(location.search));
 try {
-  if (typeof firebase !== 'undefined') {
+  if (typeof firebase !== 'undefined' && !NOSYNC) {
     firebase.initializeApp(firebaseConfig);
     db = firebase.firestore();
   }
@@ -119,6 +124,7 @@ const Sync = {
 
   async pushKey(key) {
     if (!db) return;
+    if (key === Sync.SPLIT_KEY) return Sync.syncSessions();
     try {
       let val = Store.get(key);
       const now = new Date().toISOString();
@@ -174,6 +180,7 @@ const Sync = {
     try {
       const localTs = Sync.getTimestamps();
       for (const key of Sync.SYNC_KEYS) {
+        if (key === Sync.SPLIT_KEY) { await Sync.syncSessions(Sync._full); continue; }
         const doc = await db.collection(Sync.COLLECTION).doc(key).get();
         if (doc.exists) {
           const remote = doc.data();
@@ -235,8 +242,176 @@ const Sync = {
     return false;
   },
 
+  // ---- Session history: one cloud doc per calendar year ----
+  // The history used to be one doc, downloaded on every app open and uploaded
+  // in full after every workout. It is now split by year
+  // (rulecoach_sessions_benn_2026, ...) with a small index doc recording when
+  // each year last changed. A finished workout uploads only the current year,
+  // and an app open downloads a year only if the index says it has changed.
+  // localStorage still holds the whole history under the one key, so the rest
+  // of the app is unchanged. The old single doc is left in the cloud, frozen.
+  SPLIT_KEY: 'rulecoach_sessions_benn',
+  SESS_STATE_KEY: '_rulecoach_sessions_sync',
+  yearDoc(y) { return Sync.SPLIT_KEY + '_' + y; },
+  indexDoc() { return Sync.SPLIT_KEY + '_index'; },
+  sessId(s, i) { return s && s.id ? s.id : (s && s.date ? 'd:' + s.date : 'i:' + i); },
+  sessYear(s) {
+    const y = String((s && s.date) || '').slice(0, 4);
+    return /^\d{4}$/.test(y) ? y : String(new Date().getFullYear());
+  },
+  byDate(a, b) { return new Date(a.date || 0) - new Date(b.date || 0); },
+
+  // Fingerprint of a list of sessions, the same whatever order the keys or the
+  // sessions come back in (Firestore returns map keys sorted)
+  sessSig(arr) {
+    const canon = v => Array.isArray(v) ? v.map(canon)
+      : v && typeof v === 'object'
+        ? Object.keys(v).sort().reduce((o, k) => { if (v[k] !== undefined) o[k] = canon(v[k]); return o; }, {})
+        : v;
+    const str = JSON.stringify(canon(arr.slice().sort(Sync.byDate)));
+    let h = 5381;
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+    return arr.length + ':' + str.length + ':' + (h >>> 0).toString(36);
+  },
+
+  // What this device last agreed with the cloud, per year: { ts, sig, ids }
+  getSessState() {
+    try {
+      const s = JSON.parse(localStorage.getItem(Sync.SESS_STATE_KEY));
+      if (s && s.years) return s;
+    } catch {}
+    return { years: {} };
+  },
+
+  // Three-way merge by session id. baseIds is the set both sides last agreed
+  // on: a session in the base that one side no longer has was deleted there,
+  // so it is dropped. With no base (first sync) nothing is ever dropped.
+  mergeSessions(mine, theirs, baseIds) {
+    const base = baseIds ? new Set(baseIds) : null;
+    const mineIds = new Set(mine.map(Sync.sessId));
+    const theirIds = new Set(theirs.map(Sync.sessId));
+    const out = mine.filter((s, i) => {
+      const id = Sync.sessId(s, i);
+      return theirIds.has(id) || !(base && base.has(id));
+    });
+    theirs.forEach((s, i) => {
+      const id = Sync.sessId(s, i);
+      if (!mineIds.has(id) && !(base && base.has(id))) out.push(s);
+    });
+    return out.sort(Sync.byDate);
+  },
+
+  // Reconcile the session history with the cloud, year by year. `full` (Sync
+  // Now) checks every year against its doc instead of trusting the index.
+  async syncSessions(full) {
+    if (!db) return false;
+    if (Sync._sessBusy) { Sync._sessAgain = true; return false; }
+    Sync._sessBusy = true;
+    let localChanged = false;
+    try {
+      const key = Sync.SPLIT_KEY;
+      const col = db.collection(Sync.COLLECTION);
+      const raw0 = localStorage.getItem(key);
+      let local = [];
+      try { const v = JSON.parse(raw0); if (Array.isArray(v)) local = v; } catch {}
+      const st = Sync.getSessState();
+      // Until this device has synced a year under this scheme, the old
+      // whole-history timestamp decides which side is newer
+      const legacyTs = Sync.getTimestamps()[key] || '';
+
+      const idx = await col.doc(Sync.indexDoc()).get();
+      let remoteYears = idx.exists && idx.data().years ? Object.assign({}, idx.data().years) : null;
+      if (!remoteYears) {
+        // No year docs in the cloud yet: build them from the old single doc
+        // plus whatever this device holds
+        const legacy = await col.doc(key).get();
+        const old = legacy.exists && Array.isArray(legacy.data().data) ? legacy.data().data : [];
+        const merged = Sync.mergeSessions(local, old, null);
+        if (merged.length !== local.length) { local = merged; localChanged = true; }
+        remoteYears = {};
+      }
+
+      const byYear = {};
+      local.forEach(s => { const y = Sync.sessYear(s); (byYear[y] = byYear[y] || []).push(s); });
+      const years = [...new Set([...Object.keys(byYear), ...Object.keys(remoteYears), ...Object.keys(st.years)])].sort();
+
+      for (const y of years) {
+        const mine = byYear[y] || [];
+        const base = st.years[y] || null;
+        const remoteTs = remoteYears[y] || '';
+        if (!remoteTs && !mine.length) { delete st.years[y]; continue; }
+        const mySig = Sync.sessSig(mine);
+        const knownTs = base ? base.ts : legacyTs;
+        const localDirty = base ? base.sig !== mySig : mine.length > 0 && (!remoteTs || legacyTs > remoteTs);
+        const remoteDirty = !!remoteTs && remoteTs > knownTs;
+        if (!full && base && mine.length && !localDirty && !remoteDirty) continue;
+
+        // Download the year when the cloud has moved on, on a first sync, on
+        // Sync Now, or when this device has nothing for a year the cloud holds
+        let theirs = null, theirTs = remoteTs;
+        if (remoteTs && (remoteDirty || full || !base || !mine.length)) {
+          const doc = await col.doc(Sync.yearDoc(y)).get();
+          if (doc.exists && Array.isArray(doc.data().data)) {
+            theirs = doc.data().data;
+            theirTs = doc.data().updatedAt || remoteTs;
+          }
+        }
+
+        let next = mine;
+        if (theirs) {
+          if (!mine.length) next = theirs;            // an empty phone is never a mass delete
+          else if (!theirs.length) next = mine;       // nor is an empty cloud doc
+          else if (!localDirty && theirTs > knownTs) next = theirs;
+          else next = Sync.mergeSessions(mine, theirs, base ? base.ids : null);
+        }
+        const nextSig = next === mine ? mySig : Sync.sessSig(next);
+        if (nextSig !== mySig) { byYear[y] = next; localChanged = true; }
+
+        const cloudDiffers = theirs ? Sync.sessSig(theirs) !== nextSig : next.length > 0;
+        let ts = theirTs;
+        if (cloudDiffers) {
+          // Year doc and index go up together, so the index never points at
+          // a change that did not land
+          ts = new Date().toISOString();
+          const batch = db.batch();
+          batch.set(col.doc(Sync.yearDoc(y)), { data: next, updatedAt: ts });
+          batch.set(col.doc(Sync.indexDoc()), { years: { [y]: ts }, updatedAt: ts }, { merge: true });
+          await batch.commit();
+        } else if (ts && ts !== remoteTs) {
+          // Index out of step with the year doc (a manual edit): repair it
+          await col.doc(Sync.indexDoc()).set({ years: { [y]: ts }, updatedAt: new Date().toISOString() }, { merge: true });
+        }
+        if (ts) st.years[y] = { ts, sig: nextSig, ids: next.map(Sync.sessId) };
+      }
+
+      // A workout finished while this was running: leave it and go round again
+      if (localStorage.getItem(key) !== raw0) { Sync._sessAgain = true; localChanged = false; return false; }
+      if (localChanged) {
+        const flat = years.reduce((a, y) => a.concat(byYear[y] || []), []).sort(Sync.byDate);
+        localStorage.setItem(key, JSON.stringify(flat));
+      }
+      localStorage.setItem(Sync.SESS_STATE_KEY, JSON.stringify(st));
+      return true;
+    } catch (e) {
+      console.warn('Session sync failed:', e.message);
+      localChanged = false;
+      return false;
+    } finally {
+      Sync._sessBusy = false;
+      if (Sync._sessAgain) {
+        Sync._sessAgain = false;
+        setTimeout(() => Sync.syncSessions(), 0);
+      } else if (localChanged && typeof App !== 'undefined' && App.history) {
+        try { App.history.render(); App.programme.render(); } catch {}
+      }
+    }
+  },
+
   async forceSync() {
-    await Sync.pullAll();
+    // Sync Now checks every year of the history against the cloud, not just
+    // the years the index says have changed
+    Sync._full = true;
+    try { await Sync.pullAll(); } finally { Sync._full = false; }
     // Re-render all screens with potentially updated data
     if (typeof App !== 'undefined' && App.init) {
       App.init();
@@ -966,6 +1141,12 @@ App.today.daysSinceWorkout = function(workoutName) {
 App.today.render = function() {
   const container = document.getElementById('todayContent');
   const workout = App.today.getTodayWorkout();
+  // A sync finishing re-renders this screen: keep anything half typed
+  const typed = {};
+  ['todayBwInput', 'todayWaistInput'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) typed[id] = { value: el.value, focused: document.activeElement === el };
+  });
 
   if (App.activeSession) {
     App.today.renderActiveSession(container);
@@ -1005,8 +1186,55 @@ App.today.render = function() {
         Start Workout
       </button>
     </div>
-    <button class="btn btn-outline btn-block" onclick="App.today.startAnyWorkout()">Choose a different workout</button>`;
+    <button class="btn btn-outline btn-block" onclick="App.today.startAnyWorkout()">Choose a different workout</button>
+    ${user === 'bonny' ? '' : App.holds.cardHtml() + App.bodyweight.cardHtml()}`;
+  Object.keys(typed).forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = typed[id].value;
+    if (typed[id].focused) el.focus();
+  });
   document.getElementById('finishFab').classList.remove('show');
+};
+
+// The most recent break from training: 10 days or more between two sessions,
+// or since the last one. Returns { end, days } or null. `end` is when training
+// resumed (now, if the break is still running). A break stops counting four
+// weeks after you came back from it.
+App.today.breakInfo = function(sessions, now) {
+  now = now || Date.now();
+  const DAY = 86400000;
+  const times = (sessions || []).map(s => new Date(s.date).getTime()).filter(t => !isNaN(t)).sort((a, b) => a - b);
+  if (!times.length) return null;
+  const last = times[times.length - 1];
+  if (now - last >= 10 * DAY) return { end: now, days: Math.floor((now - last) / DAY) };
+  for (let i = times.length - 1; i > 0; i--) {
+    if (now - times[i] > 28 * DAY) break;
+    if (times[i] - times[i - 1] >= 10 * DAY) return { end: times[i], days: Math.floor((times[i] - times[i - 1]) / DAY) };
+  }
+  return null;
+};
+
+// Every weight this exercise has been done at recently, lightest first
+App.today.usedWeights = function(sessions, exName) {
+  const weights = new Set();
+  let seen = 0;
+  for (let i = sessions.length - 1; i >= 0 && seen < 60; i--) {
+    const ex = sessions[i].exercises.find(e => e.name === exName);
+    if (!ex) continue;
+    seen++;
+    ex.sets.forEach(s => { if (s.status === 'done' && s.actualWeight > 0) weights.add(s.actualWeight); });
+  }
+  return [...weights].sort((a, b) => a - b);
+};
+
+// When an exercise was last actually performed, on any day (ms), or null
+App.today.lastPerformed = function(sessions, exName) {
+  for (let i = sessions.length - 1; i >= 0; i--) {
+    const ex = sessions[i].exercises.find(e => e.name === exName);
+    if (ex && ex.sets.some(s => s.status === 'done')) return new Date(sessions[i].date).getTime();
+  }
+  return null;
 };
 
 App.today.startAnyWorkout = function() {
@@ -1088,6 +1316,9 @@ App.today.startWorkout = function(name) {
   // After 3+ weeks away from this workout, last actuals are no longer a safe
   // starting point — start from the programme's targets instead.
   const layoff = !!prevSession && (Date.now() - new Date(prevSession.date).getTime()) > 21 * 86400000;
+  // Back from a break of 10+ days: anything not trained since starts lighter
+  // for one session (5% after 10 days away from it, 10% after three weeks)
+  const brk = user === 'bonny' ? null : App.today.breakInfo(allSessions);
 
   App.activeSession = {
     id: uuid(),
@@ -1097,6 +1328,11 @@ App.today.startWorkout = function(name) {
     _prevSession: prevSession,
     exercises: template.exercises.map(ex => {
       const prevEx = prevSession ? prevSession.exercises.find(pe => pe.name === ex.name) : null;
+      // Held exercises keep their fixed weight; peg machines keep their split
+      const lastT = brk && !ex.hold && !pegLabels(ex.name) ? App.today.lastPerformed(allSessions, ex.name) : null;
+      const awayDays = lastT ? (Date.now() - lastT) / 86400000 : 0;
+      const easePct = lastT && lastT < brk.end ? (awayDays >= 21 ? 0.10 : awayDays >= 10 ? 0.05 : 0) : 0;
+      const used = easePct ? App.today.usedWeights(allSessions, ex.name) : [];
       return {
         name: ex.name,
         notes: ex.notes || '',
@@ -1128,14 +1364,32 @@ App.today.startWorkout = function(name) {
           const templateMoved = prevSet && prevSet.actualWeight !== tmplTarget &&
             Math.abs(tmplTarget - prevSet.actualWeight) <= inc * 2 + 0.01;
           // A held exercise always starts at the programme's fixed weight
-          const useTemplate = tmplTarget > 0 && (!prevSet || templateMoved || layoff || ex.hold);
+          // Last time was an eased session after a break: that weight is not the
+          // working weight, so go back to the programme's target
+          const prevEased = !!prevSet && prevSet.easedFrom != null && prevSet.actualWeight < prevSet.easedFrom;
+          const useTemplate = tmplTarget > 0 && (!prevSet || templateMoved || layoff || ex.hold || prevEased);
           // Rep target: never below the programmed reps, and ratchet up from last
           // time only as far as the top of the rep range
           const rangeTop = parseInt(String(s.repRange || '').split('-').pop()) || s.targetReps;
           const startReps = useTemplate || !prevSet
             ? s.targetReps
             : Math.max(s.targetReps, Math.min(prevSet.actualReps, Math.max(rangeTop, s.targetReps)));
-          const startWeight = useTemplate || !prevSet ? tmplTarget : prevSet.actualWeight;
+          const normalWeight = useTemplate || !prevSet ? tmplTarget : prevSet.actualWeight;
+          // Ease to a weight this exercise has actually been loaded at, the one
+          // nearest the eased figure; failing that, whole steps of its increment
+          let startWeight = normalWeight;
+          if (easePct && normalWeight > 0) {
+            const aim = normalWeight * (1 - easePct);
+            const near = used.filter(w => w < normalWeight && Math.abs(w - aim) <= normalWeight * 0.06)
+              .sort((a, b) => Math.abs(a - aim) - Math.abs(b - aim))[0];
+            if (near != null) {
+              startWeight = near;
+            } else {
+              const steps = Math.max(1, Math.round(normalWeight * easePct / inc));
+              startWeight = Math.round((normalWeight - steps * inc) * 100) / 100;
+              if (startWeight <= 0) startWeight = normalWeight;
+            }
+          }
           return {
             targetReps: startReps,
             targetWeight: startWeight,
@@ -1144,6 +1398,7 @@ App.today.startWorkout = function(name) {
             actualReps: startReps,
             actualWeight: startWeight,
             status: null,
+            ...(startWeight < normalWeight ? { easedFrom: normalWeight } : {}),
             ...(prevSet ? { lastWeight: prevSet.actualWeight, lastReps: prevSet.actualReps, lastFrom: linked ? linked.from : template.name } : {}),
             ...(labels ? { pegs: startPegs } : {})
           };
@@ -1599,6 +1854,15 @@ App.today.renderActiveSession = function(container) {
       </div>
     </div>`;
 
+  const easedCount = session.exercises.filter(ex => ex.sets.some(s => s.easedFrom != null)).length;
+  if (easedCount) {
+    html += `
+    <div class="card" style="border-left:4px solid var(--accent-light);">
+      <div style="font-size:19px;font-weight:700;letter-spacing:-0.01em;">Easing back in</div>
+      <div style="font-size:16px;line-height:1.4;color:var(--text-dim);margin-top:6px;">${easedCount === 1 ? '1 exercise starts' : easedCount + ' exercises start'} lighter today because you have not done ${easedCount === 1 ? 'it' : 'them'} since your break. A lighter session will not lower your targets.</div>
+    </div>`;
+  }
+
   session.exercises.forEach((ex, ei) => {
     const exUnit = getExerciseUnit(ex.name, unit);
     const allDone = ex.sets.every(s => s.status !== null);
@@ -1626,7 +1890,7 @@ App.today.renderActiveSession = function(container) {
     html += `
     <div class="${cardClass}" id="exCard${ei}">
       <div class="exercise-header" onclick="App.today.toggleExercise(${ei})">
-        <span class="exercise-name">${esc(ex.name)}${ex.hold ? ` <span class="exercise-status-badge" style="background:var(--yellow);color:#000;font-size:10px;padding:2px 7px;vertical-align:middle;" title="${esc(ex.holdReason)}">Held</span>` : ''}</span>
+        <span class="exercise-name">${esc(ex.name)}${ex.hold ? ` <span class="exercise-status-badge" style="background:var(--yellow);color:#000;font-size:10px;padding:2px 7px;vertical-align:middle;" title="${esc(ex.holdReason)}">Held</span>` : ''}${ex.sets.some(s => s.easedFrom != null) ? ` <span class="exercise-status-badge" style="background:var(--accent-light);color:#000;font-size:10px;padding:2px 7px;vertical-align:middle;">Eased</span>` : ''}</span>
         <span style="display:flex;align-items:center;gap:4px;">
           ${badge}
           <button class="btn btn-outline btn-sm" style="font-size:11px;padding:3px 8px;margin-left:8px;" onclick="event.stopPropagation();App.today.swapExercise(${ei})">Swap</button>
@@ -2176,6 +2440,7 @@ App.today.finishWorkout = async function() {
         actualWeight: s.actualWeight,
         status: s.status,
         ...(s.extra ? { extra: true } : {}),
+        ...(s.easedFrom != null && !s.extra ? { easedFrom: s.easedFrom } : {}),
         ...(Array.isArray(s.pegs) && pegSum(s.pegs) !== null ? { pegs: s.pegs } : {})
       }))
     }))
@@ -2369,6 +2634,14 @@ App.today.applyAutoProgression = function(completedSession) {
     if (templateEx.hold) {
       const held = templateEx.sets[0].targetWeight;
       changes.push({ exercise: ex.name, action: 'hold', from: held, to: held, reason: templateEx.holdReason || 'Held — no progression' });
+      return;
+    }
+
+    // First session back after a break, done at the eased weights: leave the
+    // programme alone, so a lighter return session never lowers the targets.
+    // Lifting the normal weight anyway is treated as a normal session.
+    if (doneSets.every(s => s.easedFrom != null && s.actualWeight < s.easedFrom)) {
+      changes.push({ exercise: ex.name, action: 'hold', from: templateWeight, to: templateWeight, reason: 'Eased session after a break' });
       return;
     }
 
@@ -3214,12 +3487,11 @@ App.data = {};
 // ---- BODYWEIGHT LOG ----
 App.bodyweight = {};
 
-App.bodyweight.log = function() {
-  const wEl = document.getElementById('bwInput'), cEl = document.getElementById('waistInput');
-  let weight = parseFloat(wEl.value), waist = cEl ? parseFloat(cEl.value) : NaN;
+// Save a weigh-in and/or waist measurement. Returns false if neither is valid.
+App.bodyweight.add = function(weight, waist) {
   if (!(weight >= 30 && weight <= 300)) weight = null;
   if (!(waist >= 40 && waist <= 200)) waist = null;
-  if (weight === null && waist === null) return;
+  if (weight === null && waist === null) return false;
   const entries = Store.get('rulecoach_bodyweight') || [];
   // One entry per day: a second log on the same day fills in or corrects it
   const today = new Date().toDateString();
@@ -3228,8 +3500,145 @@ App.bodyweight.log = function() {
   if (weight !== null) entry.weight = weight;
   if (waist !== null) entry.waist = waist;
   Store.set('rulecoach_bodyweight', entries);
+  return true;
+};
+
+App.bodyweight.log = function() {
+  const wEl = document.getElementById('bwInput'), cEl = document.getElementById('waistInput');
+  if (!App.bodyweight.add(parseFloat(wEl.value), cEl ? parseFloat(cEl.value) : NaN)) return;
   wEl.value = ''; if (cEl) cEl.value = '';
   App.bodyweight.render();
+  App.today.render();
+};
+
+// Today shows this once the last weigh-in is more than a week old
+App.bodyweight.cardHtml = function() {
+  const t = e => new Date(e.date).getTime();
+  const last = (Store.get('rulecoach_bodyweight') || []).filter(e => e.weight != null).sort((a, b) => t(a) - t(b)).pop();
+  const days = last ? Math.floor((Date.now() - t(last)) / 86400000) : null;
+  if (last && days < 7) return '';
+  const lastLine = last
+    ? `Last: ${last.weight} kg, ${days >= 14 ? Math.floor(days / 7) + ' weeks ago' : days + ' days ago'}.`
+    : 'Nothing logged yet.';
+  return `
+    <div class="card" style="margin-top:16px;">
+      <div style="font-size:11px;font-weight:700;color:var(--accent-light);text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px;">Weigh-in due</div>
+      <p style="font-size:16px;line-height:1.4;color:var(--text-dim);">${lastLine}</p>
+      <div style="display:flex;gap:8px;align-items:flex-end;margin-top:12px;">
+        <div style="flex:1;min-width:0;">
+          <label for="todayBwInput">Weight (kg)</label>
+          <input type="number" id="todayBwInput" step="0.1" inputmode="decimal" style="font-size:20px;min-height:52px;">
+        </div>
+        <div style="flex:1;min-width:0;">
+          <label for="todayWaistInput">Waist (cm)</label>
+          <input type="number" id="todayWaistInput" step="0.5" inputmode="decimal" style="font-size:20px;min-height:52px;">
+        </div>
+        <button class="btn btn-primary" style="min-height:52px;" onclick="App.bodyweight.logFromToday()">Log</button>
+      </div>
+    </div>`;
+};
+
+App.bodyweight.logFromToday = function() {
+  const wEl = document.getElementById('todayBwInput'), cEl = document.getElementById('todayWaistInput');
+  if (!wEl) return;
+  if (!App.bodyweight.add(parseFloat(wEl.value), cEl ? parseFloat(cEl.value) : NaN)) { wEl.focus(); return; }
+  wEl.value = ''; if (cEl) cEl.value = '';
+  App.bodyweight.render();
+  App.today.render();
+};
+
+// ---- HOLDS ----
+// A held exercise (injury management) carries a review date in the programme
+// (holdReview, with holdSince and an optional holdGroup such as "Shoulder").
+// Once the date passes, Today asks whether to keep the hold or lift it, so a
+// hold never sits forgotten.
+App.holds = {};
+
+App.holds.dateIn = function(days) {
+  const d = new Date(Date.now() + days * 86400000);
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+};
+
+App.holds.groups = function() {
+  const groups = {};
+  (Store.get('rulecoach_programme') || []).forEach(w => w.exercises.forEach(ex => {
+    if (!ex.hold) return;
+    const key = ex.holdGroup || ex.name;
+    const g = groups[key] = groups[key] || { key, names: [], since: null, review: null };
+    if (!g.names.includes(ex.name)) g.names.push(ex.name);
+    if (ex.holdSince && (!g.since || ex.holdSince < g.since)) g.since = ex.holdSince;
+    if (ex.holdReview && (!g.review || ex.holdReview < g.review)) g.review = ex.holdReview;
+  }));
+  return Object.values(groups);
+};
+
+App.holds.due = function() {
+  const today = App.holds.dateIn(0);
+  return App.holds.groups().filter(g => g.review && g.review <= today);
+};
+
+App.holds.shortName = n => n.replace(/\s*\(.*?\)\s*/g, ' ').trim().replace(/ Machine$/, '');
+
+App.holds.cardHtml = function() {
+  const due = App.holds._due = App.holds.due();
+  return due.map((g, i) => {
+    const since = g.since
+      ? ' since ' + new Date(g.since + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+      : '';
+    const what = g.names.length === 1
+      ? (g.key === g.names[0] ? 'This has been held' : App.holds.shortName(g.names[0]) + ' has been held')
+      : g.names.length + ' exercises have been held';
+    return `
+    <div class="card" style="margin-top:16px;">
+      <div style="font-size:11px;font-weight:700;color:var(--yellow);text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px;">Hold to review</div>
+      <h2 style="font-size:20px;font-weight:700;">${esc(g.key === g.names[0] ? App.holds.shortName(g.key) : g.key)}</h2>
+      <p style="font-size:16px;line-height:1.4;color:var(--text-dim);margin-top:4px;">${esc(what)}${since}. Lift it only if it has been pain-free for two weeks.</p>
+      <div style="display:flex;gap:10px;margin-top:16px;">
+        <button class="btn btn-outline" style="flex:1;min-height:52px;" onclick="App.holds.keep(${i})">Keep 2 weeks</button>
+        <button class="btn btn-primary" style="flex:1;min-height:52px;" onclick="App.holds.lift(${i})">Lift hold</button>
+      </div>
+    </div>`;
+  }).join('');
+};
+
+// Apply a change to every held exercise in a group, on top of the latest plan
+App.holds.update = async function(g, fn) {
+  if (App.holds._busy) return;
+  App.holds._busy = true;
+  try { await Sync.pullKey('rulecoach_programme'); } finally { App.holds._busy = false; }
+  const programme = Store.get('rulecoach_programme') || [];
+  programme.forEach(w => w.exercises.forEach(ex => {
+    if (ex.hold && (ex.holdGroup || ex.name) === g.key) fn(ex);
+  }));
+  Store.set('rulecoach_programme', programme);
+  App.today.render();
+  App.programme.render();
+};
+
+App.holds.keep = function(i) {
+  const g = (App.holds._due || [])[i];
+  if (!g) return;
+  const next = App.holds.dateIn(14);
+  return App.holds.update(g, ex => { ex.holdReview = next; });
+};
+
+App.holds.lift = async function(i) {
+  const g = (App.holds._due || [])[i];
+  if (!g) return;
+  const list = g.names.map(App.holds.shortName).join(', ');
+  const ok = await App.modal.confirm({
+    title: 'Lift the hold?',
+    body: `${list} ${g.names.length === 1 ? 'goes' : 'go'} back to normal progression, one step at a time. Only do this if it has been pain-free.`,
+    confirmLabel: 'Lift hold'
+  });
+  if (!ok) return;
+  return App.holds.update(g, ex => {
+    // The exercise note was written for the hold: drop it with the hold
+    if (ex.holdReason && ex.notes && ex.notes.indexOf(ex.holdReason.slice(0, 20)) === 0) ex.notes = '';
+    delete ex.hold; delete ex.holdReason; delete ex.holdGroup; delete ex.holdSince; delete ex.holdReview;
+    ex.noRamp = true;   // climb back one step at a time
+  });
 };
 
 App.bodyweight.render = function() {
@@ -3343,6 +3752,9 @@ App.data.importData = function(event) {
       const ok = await App.modal.confirm({ title: 'Import this backup?', body: 'Overwrites your current programme, sessions and bodyweight log with the file.', confirmLabel: 'Import', danger: true });
       if (!ok) return;
       if (data.programme) Store.set('rulecoach_programme', data.programme);
+      // Forget what was last synced, so sessions missing from the file are
+      // merged back from the cloud rather than treated as deleted
+      if (data.sessions_benn) localStorage.removeItem(Sync.SESS_STATE_KEY);
       if (data.sessions_benn) Store.set('rulecoach_sessions_benn', data.sessions_benn);
       if (data.sessions_bonny) Store.set('rulecoach_sessions_bonny', data.sessions_bonny);
       if (data.settings) Store.set('rulecoach_settings', data.settings);
@@ -3363,6 +3775,7 @@ App.data.clearData = async function() {
   if (!ok) return;
   localStorage.removeItem('rulecoach_programme');
   localStorage.removeItem('rulecoach_sessions_benn');
+  localStorage.removeItem(Sync.SESS_STATE_KEY);
   localStorage.removeItem('rulecoach_sessions_bonny');
   localStorage.removeItem('rulecoach_bonny_week');
   localStorage.removeItem('rulecoach_active_session');

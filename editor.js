@@ -536,6 +536,14 @@ const Editor = {
     // Try Firebase first
     if (db) {
       try {
+        // The history is stored one doc per year, listed in an index doc
+        const idx = await db.collection(Editor.COLLECTION).doc(key + '_index').get();
+        if (idx.exists && idx.data().years) {
+          const years = Object.keys(idx.data().years).sort();
+          const docs = await Promise.all(years.map(y => db.collection(Editor.COLLECTION).doc(key + '_' + y).get()));
+          Editor.sessionCache = docs.reduce((a, d) => a.concat(d.exists && Array.isArray(d.data().data) ? d.data().data : []), []);
+          return;
+        }
         const doc = await db.collection(Editor.COLLECTION).doc(key).get();
         if (doc.exists && doc.data().data) {
           Editor.sessionCache = doc.data().data;

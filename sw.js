@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rulecoach-v52';
+const CACHE_NAME = 'rulecoach-v53';
 
 // Force activate when told to skip waiting
 self.addEventListener('message', e => {
